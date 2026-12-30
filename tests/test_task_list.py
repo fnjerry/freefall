@@ -10,7 +10,7 @@ import asyncio
 import json
 from contextlib import closing
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -53,6 +53,53 @@ def test_a_list_splits_into_its_tasks(text, items, keep):
     ],
 )
 def test_anything_else_stays_one_task(text):
+    assert queue.split(text) is None
+
+
+NOTE = "make a note in Notes with:\n   - milk\n   - eggs"
+
+
+def test_a_numbered_note_keeps_its_indented_bullets():
+    """Public #3528 (reported by NieHaiXiao): "1. " before a note whose body
+    is indented bullets made each bullet a task of its own."""
+    assert queue.from_texts([NOTE]).items == [NOTE]
+    assert queue.split("1. " + NOTE) is None
+    assert queue.from_texts(["1. " + NOTE]).items == ["1. " + NOTE]
+
+    listed = queue.split("1. " + NOTE + "\n2. Open Calendar")
+    assert listed == queue.TaskList([NOTE, "Open Calendar"])
+    assert queue.from_texts(["1. " + NOTE + "\n2. Open Calendar"]).items == [NOTE, "Open Calendar"]
+
+
+def test_numbered_steps_inside_a_note_stay_in_the_note():
+    """The Wi-Fi note of public #3528: its own "1. ... 2. ..." steps are the
+    note's text, and the next outer item is still a task of its own."""
+    note = "make a note in Notes with how to reach Wi-Fi:\n    1. Open Settings\n    2. Select Wi-Fi"
+    listed = queue.split("1. " + note + "\n2. Open Calendar\n3. Open Safari")
+    assert listed == queue.TaskList([note, "Open Calendar", "Open Safari"])
+
+    tabbed = queue.split("- write the steps down:\n\t1) Open Settings\n\t2) Select Wi-Fi\n- Open Mail")
+    assert tabbed == queue.TaskList(["write the steps down:\n\t1) Open Settings\n\t2) Select Wi-Fi", "Open Mail"])
+
+
+def test_an_open_child_under_a_checked_parent_still_runs():
+    """A checked parent is done, but an open box under it is not (public
+    #3528's caution): it runs, and a checked child is still not run."""
+    listed = queue.split("- [x] buy groceries\n  - [ ] milk\n  - [x] eggs\n- [ ] Open Calendar")
+    assert listed == queue.TaskList(["milk", "Open Calendar"], checked=["buy groceries", "eggs"])
+    nested = queue.split("- [ ] pack:\n  - passport\n  - charger\n- [x] book the hotel")
+    assert nested == queue.TaskList(["pack:\n  - passport\n  - charger"], checked=["book the hotel"])
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "1. make a note with:\n   milk and eggs\n2. Open Calendar",  # indented prose is not a list line
+        "1. a\n   - b\nplain prose in between\n2. c",
+        "In Mail:\n1. reply to Anna:\n   - say yes\n2. archive it",
+    ],
+)
+def test_nesting_never_splits_what_stayed_one_task(text):
     assert queue.split(text) is None
 
 
@@ -883,6 +930,36 @@ def test_a_question_still_stops_the_rest_of_a_written_list():
     with_session(body)
 
 
+def test_a_list_queued_behind_a_running_task_still_stops_at_a_question():
+    # Public #3547 (reported by NieHaiXiao): the lines of a list sent while
+    # another task runs are tasks, not the answer to a question one of them asks.
+    ran = []
+
+    async def body(s):
+        hold = asyncio.Event()
+        scripted(s, ["hold", "asked", "done"], ran, hold)
+        await s.start("Summarize my notes", user=True)
+        await s.start("1. Book a table\n2. Open Calendar", user=True)
+        hold.set()
+        await s.list_job
+        assert ran == ["Summarize my notes", "Book a table"]
+        assert [t["state"] for t in await s.call("tasks")][2:] == ["stopped"]
+
+    with_session(body)
+
+
+def test_the_same_list_sent_to_an_idle_session_stops_at_its_question_too():
+    ran = []
+
+    async def body(s):
+        scripted(s, ["asked", "done"], ran)
+        await s.start("1. Book a table\n2. Open Calendar", user=True)
+        await s.list_job
+        assert ran == ["Book a table"]
+
+    with_session(body)
+
+
 def test_a_closing_session_starts_no_next_task():
     log = []
 
@@ -907,6 +984,56 @@ def test_the_report_counts_a_dismissed_task_as_dismissed_not_done():
 
 # ------------------------------------------- Markdown checklists (public #3324)
 CHECKLIST = "Tasks:\n- [x] Completed one\n- [ ] Read new\n- [X] Completed two\n- [ ] Compare new"
+ONE_DONE = "- [x] Already done"
+OVER_LIMIT = ONE_DONE + "".join(f"\n- [ ] Draft {i}" for i in range(queue.MAX_ITEMS + 1))
+
+
+@pytest.mark.parametrize("text, reason", [(ONE_DONE, "already checked off"), (OVER_LIMIT, "at most 20 tasks")])
+def test_checked_boundaries_never_start_a_raw_task(text, reason):
+    log = []
+
+    async def body(s):
+        scripted(s, ["done"], log)
+        with pytest.raises(ValueError, match=reason):
+            await s.start(text, user=True)
+        assert not log and await s.call("tasks") == []
+
+    with_session(body)
+
+
+@pytest.mark.parametrize("text, reason", [(ONE_DONE, queue.ALL_CHECKED), (OVER_LIMIT, "at most 20 tasks")])
+def test_checked_boundaries_never_run_as_one_cli_task(monkeypatch, tmp_path, capsys, text, reason):
+    rc, titles, planner, out = cli_run(monkeypatch, tmp_path, [text], ['done "x"\n'], capsys)
+    assert rc == 2 and not titles and not planner.calls
+    assert reason in out
+
+
+def test_oversized_checklist_follow_up_leaves_the_running_list_intact():
+    log = []
+
+    async def body(s):
+        hold = asyncio.Event()
+        scripted(s, ["hold", "done"], log, hold)
+        await s.start("1. First\n2. Second", user=True)
+        try:
+            with pytest.raises(ValueError, match="at most 20 tasks"):
+                await s.start(OVER_LIMIT, user=True)
+            assert [t["title"] for t in await s.call("tasks")] == ["First", "Second"]
+        finally:
+            hold.set()
+        await s.list_job
+        assert log == ["First", "Second"]
+
+    with_session(body)
+
+
+def test_checked_boundaries_keep_the_limit_on_open_items_and_leave_note_content_alone():
+    at_limit = OVER_LIMIT.rsplit("\n", 1)[0]
+    listed = queue.from_texts([at_limit])
+    assert listed.items == [f"Draft {i}" for i in range(queue.MAX_ITEMS)]
+    assert listed.checked == ["Already done"]
+    note = OVER_LIMIT + "\nPut the list above into a note."
+    assert queue.split(note) is None
 
 
 def test_a_checklist_runs_only_its_open_items():
@@ -955,6 +1082,43 @@ def test_the_session_refuses_a_checklist_with_every_item_checked():
         with pytest.raises(ValueError, match="already checked off"):
             await s.start(text="- [x] a\n- [x] b", user=False)  # as MCP's run_task calls it
         assert log == [] and await s.call("tasks") == []
+
+    with_session(body)
+
+
+@pytest.mark.parametrize("unavailable", [False, True])
+def test_local_run_task_refuses_an_all_checked_list_before_screen_setup(monkeypatch, unavailable):
+    # MCP reaches call() before start() (public #3615): a missing desktop must
+    # not mask the all-checked reason, and a working one must not start capture.
+    backend = Mock(name="make_backend", side_effect=ValueError("test backend unavailable") if unavailable else None)
+    display, capturer = Mock(name="pick_display"), Mock(name="Capturer")
+    monkeypatch.setattr("freefall.capture.backends.make_backend", backend)
+    monkeypatch.setattr("freefall.capture.displays.pick_display", display)
+    monkeypatch.setattr("freefall.capture.capturer.Capturer", capturer)
+
+    async def body(s):
+        with pytest.raises(queue.AllChecked, match="already checked off"):
+            await s.call("run_task", text="- [x] a\n- [X] b", mode="dry-run")
+        backend.assert_not_called()
+        display.assert_not_called()
+        capturer.assert_not_called()
+        assert s.capture is None and await s.call("tasks") == []
+
+    with_session(body)
+
+
+def test_local_run_task_still_checks_the_mode_and_needs_a_screen_for_open_items(monkeypatch):
+    backend = Mock(name="make_backend", side_effect=ValueError("test backend unavailable"))
+    monkeypatch.setattr("freefall.capture.backends.make_backend", backend)
+
+    async def body(s):
+        with pytest.raises(ValueError, match="mode unavailable"):
+            await s.call("run_task", text="- [x] a\n- [x] b", mode="unknown")
+        backend.assert_not_called()
+        with pytest.raises(ValueError, match="test backend unavailable"):
+            await s.call("run_task", text="- [x] a\n- [ ] b", mode="dry-run")
+        backend.assert_called_once()
+        assert s.capture is None and await s.call("tasks") == []
 
     with_session(body)
 

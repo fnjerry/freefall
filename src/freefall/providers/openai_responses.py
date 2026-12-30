@@ -9,7 +9,7 @@ import httpx
 
 from . import _http
 from ._http import _safe_error_text
-from .base import Frame, Message, ProviderError, StreamTiming, parse_retry_after
+from .base import Frame, Message, ProviderError, StreamTiming, parse_retry_after, prompt_cache_key
 
 
 def image_part(frame: Frame):
@@ -32,11 +32,22 @@ class OpenAIResponses:
     supports_images = True
     supports_audio_in = False
 
-    def __init__(self, model="gpt-6-luna", *, api_key=None, base_url="https://api.openai.com/v1"):
+    def __init__(
+        self,
+        model="gpt-6-luna",
+        *,
+        api_key=None,
+        base_url="https://api.openai.com/v1",
+        cache_key=None,
+    ):
         self.model = model
         self.name = f"openai:{model}"
         self.api_key = api_key
         self.base_url = base_url.rstrip("/")
+        self.prompt_cache_key = prompt_cache_key(cache_key)
+
+    def set_cache_key(self, seed: str | None) -> None:
+        self.prompt_cache_key = prompt_cache_key(seed)
 
     async def stream(self, messages: list[Message], *, images=(), tools=(), max_tokens=800):
         self.timing = StreamTiming()
@@ -46,6 +57,7 @@ class OpenAIResponses:
             "stream": True,
             "store": False,
             "max_output_tokens": max_tokens,
+            "prompt_cache_key": self.prompt_cache_key,
         }
         if tools:
             body["tools"] = [{"type": "function", **asdict(t)} for t in tools]
@@ -124,6 +136,10 @@ class OpenAIResponses:
                     usage = usage if isinstance(usage, dict) else {}
                     self.timing.input_tokens = usage.get("input_tokens")
                     self.timing.output_tokens = usage.get("output_tokens")
+                    details = usage.get("input_tokens_details")
+                    cached = details.get("cached_tokens") if isinstance(details, dict) else None
+                    if isinstance(cached, int) and not isinstance(cached, bool) and cached >= 0:
+                        self.timing.cached_tokens = cached
                     handed_off = True
                     _http.finish_later(response, lines)  # the connection goes back to the pool
                     return
@@ -146,11 +162,19 @@ class OpenAIResponses:
 
 
 def _event_reason(event: dict) -> str:
-    """ ": <code>: <message>" of an error event, scrubbed, or ""."""
+    """Return a scrubbed reason for a failed stream, or an empty string."""
     err = event.get("error")
     if not isinstance(err, dict):
         response = event.get("response")
         err = response.get("error") or response.get("incomplete_details") if isinstance(response, dict) else None
+    if not isinstance(err, dict) and event.get("type") == "error":
+        # Responses puts these fields on the event itself. Never echo the whole event.
+        message = event.get("message")
+        code = event.get("code")
+        if isinstance(message, str) and message.strip():
+            err = {"message": message, "code": code}
+        elif isinstance(code, str) and code.strip():
+            err = {"message": code}
     if not isinstance(err, dict):
         return ""
     text = _safe_error_text(json.dumps({"error": err}).encode(), limit=200)
